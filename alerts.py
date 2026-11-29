@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-alerts.py - оповещение в Telegram, когда цена подходит к уровню (порог по умолчанию 2%).
+alerts.py - сигналы в Telegram: покупка (уровень снизу в 0.5-2% и RSI<35) и продажа (уровень сверху и RSI>60).
 Уровни: (1) где за год торговали больше всего (профиль объёма по дневным свечам),
         (2) три самые крупные лимитки покупателей и продавцов в стакане (+-8%).
 Данные: публичные API OKX (запасной Bybit), ключи бирж не нужны.
@@ -13,7 +13,12 @@ import requests
 
 DEFAULT_COINS = "BTC,ETH,SOL,XRP,BNB,TRX,LINK,DOGE,ADA,AVAX,LTC,BCH,AAVE,SUI"
 COINS = [c.strip().upper() for c in os.environ.get("COINS", DEFAULT_COINS).split(",") if c.strip()]
-THRESH = float(os.environ.get("THRESH_PCT", "2")) / 100.0
+THRESH = float(os.environ.get("THRESH_PCT", "2")) / 100.0        # дальняя граница окна
+MIN_DIST = float(os.environ.get("MIN_DIST_PCT", "0.5")) / 100.0   # ближняя граница окна
+BUY_RSI = float(os.environ.get("BUY_RSI", "35"))                  # покупка: RSI ниже
+SELL_RSI = float(os.environ.get("SELL_RSI", "60"))                # продажа: RSI выше
+WALL_MULT = float(os.environ.get("WALL_MULT", "3"))               # крупная лимитка: >= N медиан
+HEARTBEAT_DAYS = float(os.environ.get("HEARTBEAT_DAYS", "7"))
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 COOLDOWN = 24 * 3600          # по одному уровню не чаще раза в сутки
 TEST = os.environ.get("TEST", "").strip().lower() == "true"
@@ -171,15 +176,20 @@ def wall_levels(coin, book, price):
             asks[k] = asks.get(k, 0.0) + px * sz
     out = []
     for side, d in (("below", bids), ("above", asks)):
+        if len(d) < 5:
+            continue
+        med = sorted(d.values())[len(d) // 2]
         chosen = []
         for k, v in sorted(d.items(), key=lambda kv: kv[1], reverse=True):
+            if v < WALL_MULT * med:
+                break
             if all(abs(k - k2) >= 2 for k2, _ in chosen):
                 chosen.append((k, v))
             if len(chosen) == TOP_N:
                 break
         for k, v in chosen:
             out.append(dict(kind="wall", side=side, px=math.exp((k + 0.5) * lb), strength=v,
-                            key=f"{coin}|wall|{side}|{k}"))
+                            mult=v / med, key=f"{coin}|wall|{side}|{k}"))
     return out
 
 
@@ -215,7 +225,7 @@ def describe(L):
     if L["kind"] == "vp":
         return f"зона, где за год торговали больше всего ({L['strength'] * 100:.1f}% объёма)"
     who = "покупателей" if L["side"] == "below" else "продавцов"
-    return f"крупная лимитка {who} в стакане ({fm(L['strength'])})"
+    return f"крупная лимитка {who} в стакане ({fm(L['strength'])}, в {L['mult']:.0f} раз больше обычной)"
 
 
 def level_line(L):
@@ -269,8 +279,31 @@ def load_state():
 
 def save_state(state):
     now = time.time()
-    state = {k: v for k, v in state.items() if now - v < 3 * 86400}
+    state = {k: v for k, v in state.items() if k.startswith('_') or now - v < 3 * 86400}
     json.dump(state, open(STATE_FILE, "w"), indent=1, sort_keys=True)
+
+
+def signals(r):
+    """Возвращает (тип, уровни в окне) или None. Тип: buy / sell."""
+    rsi = r["rsi"]
+    if rsi is None:
+        return None
+    win = [L for L in r["levels"] if MIN_DIST <= abs(L["dist"]) <= THRESH]
+    if rsi < BUY_RSI:
+        lv = sorted([L for L in win if L["side"] == "below"], key=lambda L: abs(L["dist"]))
+        if lv:
+            return "buy", lv
+    if rsi > SELL_RSI:
+        lv = sorted([L for L in win if L["side"] == "above"], key=lambda L: abs(L["dist"]))
+        if lv:
+            return "sell", lv
+    return None
+
+
+def why(kind, r):
+    if kind == "buy":
+        return f"Почему: цена подошла к уровню снизу, RSI(1д) {r['rsi']:.0f} ниже {BUY_RSI:.0f}, то есть монета перепродана."
+    return f"Почему: цена подошла к уровню сверху, RSI(1д) {r['rsi']:.0f} выше {SELL_RSI:.0f}, то есть монета перекуплена."
 
 
 def main():
@@ -285,18 +318,29 @@ def main():
             print(f"{coin}: нет данных")
         else:
             results.append(r)
-            near = min(r["levels"], key=lambda L: abs(L["dist"])) if r["levels"] else None
-            print(f"{coin} {fp(r['price'])}: ближайший уровень " + (level_line(near) if near else "нет"))
+            sg = signals(r)
+            print(f"{coin} {fp(r['price'])} RSI {r['rsi'] if r['rsi'] is None else round(r['rsi'])}: "
+                  + ("сигнал " + sg[0] if sg else "нет сигнала"))
         time.sleep(0.2)
     if not results:
         print("Не удалось получить данные ни по одной монете")
         sys.exit(1)
 
     if TEST:
-        blocks = ["Тест: бот работает. Для каждой монеты показан ближайший уровень (порог не учитывается)."]
+        blocks = ["Тест: бот работает. Показан статус по каждой монете (сигналы в тесте не отправляются, "
+                  "кроме тех, что есть сейчас)."]
         for r in results:
-            near = min(r["levels"], key=lambda L: abs(L["dist"]))
-            blocks.append(f"{r['coin']}  {fp(r['price'])}\n  {level_line(near)}\n  {ctx_line(r)}")
+            sg = signals(r)
+            win = sorted([L for L in r["levels"] if MIN_DIST <= abs(L["dist"]) <= THRESH],
+                         key=lambda L: abs(L["dist"]))
+            head = f"{r['coin']}  {fp(r['price'])}  RSI {r['rsi']:.0f}" if r["rsi"] is not None else f"{r['coin']}  {fp(r['price'])}"
+            if sg:
+                body = ("СИГНАЛ " + ("ПОКУПКА" if sg[0] == "buy" else "ПРОДАЖА") + "\n  " + level_line(sg[1][0]))
+            elif win:
+                body = "уровень в окне есть, но RSI не подтверждает:\n  " + level_line(win[0])
+            else:
+                body = "в окне 0.5-2% уровней нет"
+            blocks.append(f"{head}\n  {body}")
         send_telegram("\n\n".join(blocks))
         return
 
@@ -304,26 +348,41 @@ def main():
     now = time.time()
     alerts = []
     for r in results:
-        near = sorted([L for L in r["levels"] if abs(L["dist"]) <= THRESH], key=lambda L: abs(L["dist"]))
-        chosen = next((L for L in near if now - state.get(L["key"], 0) >= COOLDOWN), None)
+        sg = signals(r)
+        if not sg:
+            continue
+        kind, lv = sg
+        chosen = next((L for L in lv if now - state.get(L["key"], 0) >= COOLDOWN), None)
         if chosen:
-            alerts.append((r, chosen, [L for L in near if L is not chosen]))
-    if not alerts:
-        print("Оповещений нет")
-        save_state(state)
-        return
+            alerts.append((kind, r, chosen, [L for L in lv if L is not chosen]))
+
     blocks = []
-    for r, L, others in alerts:
-        lines = [f"🔔 {r['coin']}  {fp(r['price'])}", f"  {level_line(L)}"]
+    for kind, r, L, others in alerts:
+        title = "🟢 ПОКУПКА?" if kind == "buy" else "🔴 ПРОДАЖА?"
+        lines = [f"{title} {r['coin']}  {fp(r['price'])}", f"  {level_line(L)}"]
         for o in others[:2]:
             lines.append(f"  ещё рядом: {level_line(o)}")
         lines.append(f"  {ctx_line(r)}")
+        lines.append(f"  {why(kind, r)}")
         blocks.append("\n".join(lines))
-    blocks.append("Справочная информация, не рекомендация. Решение о покупке или продаже за вами.")
+    if blocks:
+        blocks.append("Справочная информация, не рекомендация. Решение о покупке или продаже за вами.")
+
+    hb_due = now - state.get("_heartbeat", 0) >= HEARTBEAT_DAYS * 86400
+    if hb_due:
+        blocks.append(f"Бот жив. Проверено монет: {len(results)} из {len(COINS)}. "
+                      f"Сигналы приходят только когда есть уровень в 0.5-2% и RSI подтверждает.")
+
+    if not blocks:
+        print("Оповещений нет")
+        save_state(state)
+        return
     if send_telegram("\n\n".join(blocks)):
-        for r, L, others in alerts:
+        for kind, r, L, others in alerts:
             for x in [L] + others:
                 state[x["key"]] = now
+        if hb_due:
+            state["_heartbeat"] = now
     save_state(state)
 
 
