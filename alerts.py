@@ -19,6 +19,18 @@ BUY_RSI = float(os.environ.get("BUY_RSI", "35"))                  # покупк
 SELL_RSI = float(os.environ.get("SELL_RSI", "60"))                # продажа: RSI выше
 WALL_MULT = float(os.environ.get("WALL_MULT", "3"))               # крупная лимитка: >= N медиан
 HEARTBEAT_DAYS = float(os.environ.get("HEARTBEAT_DAYS", "7"))
+MIN_VP = float(os.environ.get("MIN_VP_PCT", "1")) / 100.0         # зона объёма: не меньше N% годового объёма
+# минимальная сумма крупной лимитки в стакане, $ (прикинуто по размеру стаканов монет)
+MIN_WALL = {"BTC": 1_000_000, "ETH": 1_000_000,
+            "SOL": 300_000, "XRP": 300_000, "BNB": 300_000,
+            "LINK": 100_000, "DOGE": 100_000, "ADA": 100_000, "AVAX": 100_000, "SUI": 100_000, "TRX": 100_000,
+            "LTC": 50_000, "BCH": 50_000, "AAVE": 50_000}
+MIN_WALL_DEFAULT = 100_000
+_ov = os.environ.get("WALL_MIN_USD", "").strip()
+
+
+def min_wall(coin):
+    return float(_ov) if _ov else MIN_WALL.get(coin, MIN_WALL_DEFAULT)
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 COOLDOWN = 24 * 3600          # по одному уровню не чаще раза в сутки
 TEST = os.environ.get("TEST", "").strip().lower() == "true"
@@ -159,6 +171,8 @@ def vp_levels(coin, candles, price):
     out = []
     for side in ("below", "above"):
         for px, v, k in pick(bins, VP_BIN, price, TOP_N, side):
+            if v / total < MIN_VP:
+                continue
             out.append(dict(kind="vp", side=side, px=px, strength=v / total, key=f"{coin}|vp|{k}"))
     return out
 
@@ -181,8 +195,8 @@ def wall_levels(coin, book, price):
         med = sorted(d.values())[len(d) // 2]
         chosen = []
         for k, v in sorted(d.items(), key=lambda kv: kv[1], reverse=True):
-            if v < WALL_MULT * med:
-                break
+            if v < max(WALL_MULT * med, min_wall(coin)):
+                continue
             if all(abs(k - k2) >= 2 for k2, _ in chosen):
                 chosen.append((k, v))
             if len(chosen) == TOP_N:
